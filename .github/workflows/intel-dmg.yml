@@ -86,7 +86,15 @@ jobs:
             '本包为 ad-hoc 签名(未公证)，仅供自用。' \
             > "$stage/安装说明 - Read Me.txt"
           dmg="$PWD/_output/Cage-$version-macos-amd64.dmg"
-          bash scripts/create-macos-dmg.sh "$stage" "$dmg"
+          # hdiutil 偶发 "Resource busy"（Spotlight / diskimages 竞态），重试即可。
+          ok=0
+          for attempt in 1 2 3; do
+            rm -f "$dmg"
+            if bash scripts/create-macos-dmg.sh "$stage" "$dmg"; then ok=1; break; fi
+            echo "hdiutil 第 $attempt 次失败，15 秒后重试" >&2
+            sleep 15
+          done
+          [[ "$ok" == 1 && -s "$dmg" ]]
           ( cd _output && shasum -a 256 "$(basename "$dmg")" > "$(basename "$dmg").sha256" )
           ls -lh _output/*.dmg
 
