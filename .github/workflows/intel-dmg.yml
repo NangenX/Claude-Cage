@@ -1,0 +1,101 @@
+name: Build Intel Mac DMG
+
+# 只为 Intel(x86_64) Mac 产出 DMG。
+# 为什么必须 macos-15-intel：Cage.app 内置自编译的 QEMU 运行时(scripts/build-intel-macos-runtime.sh)，
+# 交叉编译不了，必须在 x86_64 原生机器上编。
+# 没有 Apple Developer 证书时用 ad-hoc 签名(CAGE_SIGNING_IDENTITY='-')，安装后需去隔离属性。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "要构建的提交(40位SHA或分支名；留空=当前分支最新提交)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  dmg:
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 确认源码与机器架构
+        run: |
+          set -euo pipefail
+          echo "commit=$(git rev-parse HEAD)"
+          echo "version=$(tr -d '\r\n' < VERSION)"
+          [[ "$(uname -s)" == Darwin ]]
+          [[ "$(uname -m)" == x86_64 ]]
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: 准备 Intel 运行时依赖
+        run: bash scripts/ci-intel-macos-deps.sh
+
+      - name: 复用 QEMU 运行时编译缓存
+        uses: actions/cache@v4
+        with:
+          path: _output/intel-runtime
+          key: intel-runtime-${{ hashFiles('scripts/build-intel-macos-runtime.sh', 'patches/qemu-intel-macos/**') }}
+
+      - name: 编译 Cage.app(ad-hoc 签名)
+        env:
+          CAGE_SIGNING_IDENTITY: "-"
+          CAGE_BUILD_PYTHON: python3
+          CAGE_BUILD_JOBS: "4"
+        run: bash scripts/build-app.sh
+
+      - name: 打包 DMG
+        run: |
+          set -euo pipefail
+          version="$(tr -d '\r\n' < VERSION)"
+          stage="$(mktemp -d "$RUNNER_TEMP/cage-dmg.XXXXXX")"
+          ditto _output/Cage.app "$stage/Cage.app"
+          ln -s /Applications "$stage/Applications"
+          printf '%s\n' \
+            '把 Cage.app 拖进 Applications 即可。' \
+            '首次打开若提示"已损坏"或"无法验证开发者"，在终端执行：' \
+            '  xattr -dr com.apple.quarantine /Applications/Cage.app' \
+            '本包为 ad-hoc 签名(未公证)，仅供自用。' \
+            > "$stage/安装说明 - Read Me.txt"
+          dmg="$PWD/_output/Cage-$version-macos-amd64.dmg"
+          bash scripts/create-macos-dmg.sh "$stage" "$dmg"
+          ( cd _output && shasum -a 256 "$(basename "$dmg")" > "$(basename "$dmg").sha256" )
+          ls -lh _output/*.dmg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Cage-macos-amd64-dmg
+          path: |
+            _output/*.dmg
+            _output/*.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
